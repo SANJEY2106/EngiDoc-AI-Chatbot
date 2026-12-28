@@ -5,45 +5,26 @@ import { MessageList } from './components/Chat/MessageList';
 import { MessageInput } from './components/Chat/MessageInput';
 import { SourcePreviewModal } from './components/Modals/SourcePreviewModal';
 import { ConfirmModal } from './components/Modals/ConfirmModal';
-import { INITIAL_DOCUMENTS } from './data/mockDocuments';
-import { INITIAL_MESSAGES, generateMockResponse } from './data/mockResponses';
+import {
+  askQuestion,
+  checkHealth,
+  deletePdfDocument,
+  fetchDocuments,
+  uploadPdfDocument,
+} from './services/api';
 import './styles/layout.css';
 
-function buildUploadedDoc(file, index) {
-  const cleanTitle = file.name
-    .replace(/\.pdf$/i, '')
-    .replace(/[_-]+/g, ' ')
-    .trim();
-  const sizeMB = Math.max(0.08, file.size / (1024 * 1024));
-  const mockPages = Math.max(8, Math.round(sizeMB * 16 + 12));
-
-  return {
-    id: `doc-upload-${Date.now()}-${index}`,
-    filename: file.name,
-    title: cleanTitle || 'Uploaded Automotive Specification',
-    category: 'Uploaded PDF',
-    standard: 'Pending Parse',
-    pages: mockPages,
-    sizeMB,
-    uploadedAt: new Date().toISOString().slice(0, 10),
-    status: 'indexing',
-    progress: 12,
-    revision: 'Local Upload',
-    summary:
-      'Locally added PDF queued in the Phase 1 UI prototype. Document chunking, OCR, and vector embedding will connect in Phase 2.',
-    sampleExcerpt: `Mock preview generated for "${file.name}". Once backend ingestion is enabled, extracted passages, torque tables, and section citations from this PDF will appear here.`,
-    sections: [
-      { title: '1.0 Document Overview (Mock)', page: 1 },
-      { title: '2.0 Technical Specifications (Mock)', page: Math.min(mockPages, 8) },
-    ],
-  };
-}
-
 export function App() {
-  const [documents, setDocuments] = useState(INITIAL_DOCUMENTS);
+  const [documents, setDocuments] = useState([]);
   const [selectedDocIds, setSelectedDocIds] = useState([]);
-  const [messages, setMessages] = useState(INITIAL_MESSAGES);
+  const [messages, setMessages] = useState([]);
   const [isGenerating, setIsGenerating] = useState(false);
+
+  const [backendStatus, setBackendStatus] = useState({
+    connected: false,
+    geminiConfigured: false,
+    checked: false,
+  });
 
   const [isDesktopSidebarOpen, setIsDesktopSidebarOpen] = useState(true);
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
@@ -53,22 +34,43 @@ export function App() {
   const [toastText, setToastText] = useState('');
 
   const fileInputRef = useRef(null);
-  const pendingTimersRef = useRef([]);
   const toastTimerRef = useRef(null);
 
   const showToast = useCallback((text) => {
     setToastText(text);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToastText(''), 3400);
+    toastTimerRef.current = window.setTimeout(() => setToastText(''), 3800);
   }, []);
 
   useEffect(() => {
-    const timers = pendingTimersRef.current;
+    let active = true;
+
+    async function bootstrap() {
+      try {
+        const health = await checkHealth();
+        if (!active) return;
+        setBackendStatus({
+          connected: true,
+          geminiConfigured: Boolean(health.geminiConfigured),
+          checked: true,
+        });
+
+        const docs = await fetchDocuments();
+        if (!active) return;
+        setDocuments(docs);
+      } catch {
+        if (!active) return;
+        setBackendStatus({
+          connected: false,
+          geminiConfigured: false,
+          checked: true,
+        });
+      }
+    }
+
+    bootstrap();
     return () => {
-      timers.forEach((id) => {
-        window.clearTimeout(id);
-        window.clearInterval(id);
-      });
+      active = false;
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
   }, []);
@@ -86,36 +88,44 @@ export function App() {
     }
   };
 
-  const handleUploadFiles = (files) => {
-    const newDocs = files.map((file, idx) => buildUploadedDoc(file, idx));
-    setDocuments((prev) => [...newDocs, ...prev]);
-    showToast(
-      `Uploaded ${newDocs.length} PDF${newDocs.length === 1 ? '' : 's'} — indexing (mock)`
-    );
+  const handleUploadFiles = async (files) => {
+    if (!backendStatus.connected) {
+      showToast('Start the FastAPI backend on port 8000 to upload PDFs');
+      return;
+    }
 
-    // Simulate realistic client-side PDF indexing progress
-    newDocs.forEach((newDoc) => {
-      let progress = 12;
-      const intervalId = window.setInterval(() => {
-        progress = Math.min(100, progress + 22);
+    for (const file of files) {
+      const tempId = `uploading-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const placeholder = {
+        id: tempId,
+        filename: file.name,
+        title: file.name.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' '),
+        category: 'Uploaded PDF',
+        standard: 'Parsing PDF…',
+        pages: 0,
+        sizeMB: Math.max(0.01, file.size / (1024 * 1024)),
+        uploadedAt: new Date().toISOString().slice(0, 10),
+        status: 'indexing',
+        progress: 45,
+        revision: 'Uploading',
+        summary: 'Extracting text and indexing chunks on the FastAPI backend…',
+        sampleExcerpt: '',
+        sections: [],
+      };
+
+      setDocuments((prev) => [placeholder, ...prev]);
+
+      try {
+        const savedDoc = await uploadPdfDocument(file);
         setDocuments((prev) =>
-          prev.map((doc) =>
-            doc.id === newDoc.id
-              ? {
-                  ...doc,
-                  progress,
-                  status: progress >= 100 ? 'indexed' : 'indexing',
-                  standard: progress >= 100 ? 'Indexed Locally' : 'Pending Parse',
-                }
-              : doc
-          )
+          prev.map((doc) => (doc.id === tempId ? savedDoc : doc))
         );
-        if (progress >= 100) {
-          window.clearInterval(intervalId);
-        }
-      }, 280);
-      pendingTimersRef.current.push(intervalId);
-    });
+        showToast(`Indexed ${savedDoc.filename} (${savedDoc.pages} pages)`);
+      } catch (err) {
+        setDocuments((prev) => prev.filter((doc) => doc.id !== tempId));
+        showToast(err.message || `Failed to upload ${file.name}`);
+      }
+    }
   };
 
   const handleToggleSelectDoc = (docId) => {
@@ -126,19 +136,22 @@ export function App() {
     );
   };
 
-  const handleRemoveDoc = (docId) => {
+  const handleRemoveDoc = async (docId) => {
     const target = documents.find((d) => d.id === docId);
-    setDocuments((prev) => prev.filter((d) => d.id !== docId));
-    setSelectedDocIds((prev) => prev.filter((id) => id !== docId));
-    if (previewData?.document?.id === docId) {
-      setPreviewData(null);
-    }
-    if (target) {
-      showToast(`Removed ${target.filename}`);
+    try {
+      await deletePdfDocument(docId);
+      setDocuments((prev) => prev.filter((d) => d.id !== docId));
+      setSelectedDocIds((prev) => prev.filter((id) => id !== docId));
+      if (previewData?.document?.id === docId) {
+        setPreviewData(null);
+      }
+      if (target) showToast(`Removed ${target.filename}`);
+    } catch (err) {
+      showToast(err.message || 'Could not remove document');
     }
   };
 
-  const handleSendMessage = (text) => {
+  const handleSendMessage = async (text) => {
     const trimmed = text.trim();
     if (!trimmed || isGenerating) return;
 
@@ -153,20 +166,37 @@ export function App() {
     setMessages((prev) => [...prev, userMsg]);
     setIsGenerating(true);
 
-    const timerId = window.setTimeout(() => {
-      const mockReply = generateMockResponse(trimmed, documents, selectedDocIds);
+    try {
+      const reply = await askQuestion(trimmed, selectedDocIds);
       const assistantMsg = {
         id: `msg-assistant-${Date.now()}`,
         role: 'assistant',
-        content: mockReply.content,
-        sources: mockReply.sources,
+        content: reply.content,
+        sources: reply.sources || [],
         timestamp: new Date().toISOString(),
       };
       setMessages((prev) => [...prev, assistantMsg]);
+    } catch (err) {
+      const errorMsg = {
+        id: `msg-error-${Date.now()}`,
+        role: 'assistant',
+        content: {
+          summary:
+            'Could not reach the Phase 2 backend server (`http://localhost:8000`). Make sure FastAPI is running.',
+          bullets: [
+            'Open a second terminal inside `backend/`.',
+            'Run `uvicorn app.main:app --reload --port 8000`.',
+            'Make sure `GEMINI_API_KEY` is configured inside `backend/.env`.',
+          ],
+          note: err.message || 'Network connection error.',
+        },
+        sources: [],
+        timestamp: new Date().toISOString(),
+      };
+      setMessages((prev) => [...prev, errorMsg]);
+    } finally {
       setIsGenerating(false);
-    }, 1250);
-
-    pendingTimersRef.current.push(timerId);
+    }
   };
 
   const handleOpenSource = (citation) => {
@@ -203,6 +233,7 @@ export function App() {
         onPreviewDoc={handlePreviewDoc}
         onRemoveDoc={handleRemoveDoc}
         fileInputRef={fileInputRef}
+        backendStatus={backendStatus}
       />
 
       <div className="chat-workspace">

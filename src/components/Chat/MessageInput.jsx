@@ -118,7 +118,7 @@ export function MessageInput({
 
         <div className="composer-footer-row">
           <span>
-            Phase 1 UI Prototype — Simulated answers from mock engineering PDFs
+            Phase 2 RAG — Answers grounded in your uploaded PDFs via Gemini API
           </span>
           <span className="composer-hint">
             <kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line

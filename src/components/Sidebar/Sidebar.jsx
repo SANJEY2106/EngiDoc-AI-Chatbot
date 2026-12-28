@@ -18,6 +18,7 @@ export function Sidebar({
   onPreviewDoc,
   onRemoveDoc,
   fileInputRef,
+  backendStatus,
 }) {
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -162,7 +163,15 @@ export function Sidebar({
                 Select checkboxes to scope Q&amp;A
               </span>
             </div>
-            <span className="mock-mode-pill">Phase 1 · Mock</span>
+            <span className="mock-mode-pill">
+              {!backendStatus?.checked
+                ? 'Connecting…'
+                : backendStatus.connected
+                  ? backendStatus.geminiConfigured
+                    ? 'Phase 2 · Gemini'
+                    : 'Phase 2 · No Key'
+                  : 'API Offline'}
+            </span>
           </footer>
         </div>
       </aside>
