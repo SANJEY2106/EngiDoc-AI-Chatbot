@@ -15,20 +15,39 @@ except ImportError:  # pragma: no cover
     genai = None
     types = None
 
+DEFAULT_CHAT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_EMBED_MODEL = "text-embedding-004"
+
+SYSTEM_INSTRUCTION = (
+    "You are AutoSpec AI, a precise automotive engineering document assistant. "
+    "Answer the user's question strictly using ONLY the provided PDF excerpts. "
+    "Do not invent technical specifications, numbers, torque values, or procedures. "
+    "If the retrieved excerpts do not contain enough information to answer, clearly state: "
+    '"The requested information was not found in the uploaded documents." '
+    "Do not fabricate page numbers or citations."
+)
+
 
 def get_api_key() -> str:
-    key = os.getenv("GEMINI_API_KEY", "").strip()
+    key = os.getenv("GEMINI_API_KEY", "").strip().strip('"').strip("'")
     if key == "your_gemini_api_key_here":
         return ""
     return key
 
 
 def get_chat_model() -> str:
-    return os.getenv("GEMINI_CHAT_MODEL", "gemini-2.5-flash").strip()
+    """Centralized chat model resolver supporting GEMINI_MODEL (and legacy GEMINI_CHAT_MODEL)."""
+    model = (
+        os.getenv("GEMINI_MODEL")
+        or os.getenv("GEMINI_CHAT_MODEL")
+        or DEFAULT_CHAT_MODEL
+    ).strip()
+    return model.removeprefix("models/")
 
 
 def get_embed_model() -> str:
-    return os.getenv("GEMINI_EMBED_MODEL", "text-embedding-004").strip()
+    model = (os.getenv("GEMINI_EMBED_MODEL") or DEFAULT_EMBED_MODEL).strip()
+    return model.removeprefix("models/")
 
 
 def get_client():
@@ -36,6 +55,73 @@ def get_client():
     if not api_key or genai is None:
         return None
     return genai.Client(api_key=api_key)
+
+
+def list_available_generation_models(client=None) -> list[str]:
+    """Query Google's model-list endpoint via the SDK for usable Gemini text models."""
+    active_client = client or get_client()
+    if active_client is None:
+        return []
+    models: list[str] = []
+    try:
+        for m in active_client.models.list():
+            name = (getattr(m, "name", "") or "").removeprefix("models/")
+            if not name.startswith("gemini-"):
+                continue
+            supported = getattr(m, "supported_actions", None) or []
+            if supported and "generateContent" not in supported:
+                continue
+            models.append(name)
+    except Exception:
+        return []
+    return models
+
+
+def _pick_fallback_model(available: list[str], failed_model: str) -> str | None:
+    """Select the best available flash model from the account's live model list."""
+    candidates = [m for m in available if m != failed_model and "embed" not in m]
+    if not candidates:
+        return None
+    for preferred in ("flash-lite", "flash", "pro"):
+        for model_name in candidates:
+            if preferred in model_name:
+                return model_name
+    return candidates[0]
+
+
+def _classify_gemini_error(exc: Exception) -> tuple[str, str]:
+    """Return a clear, safe user-facing title and detail for Gemini API errors."""
+    msg = str(exc)
+    lower = msg.lower()
+    if "401" in lower or "unauthenticated" in lower or "api key not valid" in lower:
+        return (
+            "Gemini API authentication failed (`401`). Please check that `GEMINI_API_KEY` in `backend/.env` is valid.",
+            "Authentication error — verify your key from https://aistudio.google.com/apikey and restart the backend.",
+        )
+    if "403" in lower or "permission_denied" in lower:
+        return (
+            "Gemini API access denied (`403`). Verify that the Gemini API is enabled for your key's project.",
+            "Permission denied by Google API.",
+        )
+    if "404" in lower or "not_found" in lower or "no longer available" in lower:
+        return (
+            f"The configured model `{get_chat_model()}` is unavailable (`404`). Run `python test_gemini.py` in `backend/` to see your available models.",
+            msg[:240],
+        )
+    if "429" in lower or "resource_exhausted" in lower or "quota" in lower:
+        return (
+            "Gemini API rate limit or quota exceeded (`429`). Wait a moment and try again.",
+            "Quota/rate-limit reached on this API key.",
+        )
+    if "503" in lower or "500" in lower or "unavailable" in lower:
+        return (
+            "Gemini API service is temporarily unavailable. Please retry in a few seconds.",
+            msg[:200],
+        )
+    return (
+        f"Gemini API request failed: `{type(exc).__name__}`. Check your network and `backend/.env` configuration.",
+        msg[:240],
+    )
 
 
 def extract_pdf_pages(pdf_path: str) -> list[dict[str, Any]]:
@@ -173,7 +259,6 @@ def retrieve_relevant_chunks(
         emb = chunk.get("embedding")
         if query_vec is not None and emb:
             score = _cosine_similarity(query_vec, emb)
-            # Blend slight lexical boost for exact engineering codes/part numbers
             kw = _keyword_score(query, chunk["text"])
             final_score = max(0.0, min(0.99, score * 0.85 + kw * 0.15))
         else:
@@ -215,19 +300,32 @@ def _parse_json_reply(raw: str) -> dict[str, Any] | None:
     return None
 
 
+def _invoke_gemini(client, model_name: str, prompt: str):
+    config = (
+        types.GenerateContentConfig(
+            temperature=0.2,
+            system_instruction=SYSTEM_INSTRUCTION,
+        )
+        if types
+        else None
+    )
+    return client.models.generate_content(
+        model=model_name,
+        contents=prompt,
+        config=config,
+    )
+
+
 def generate_answer(
     question: str,
     retrieved: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Generate a grounded, cited answer using Gemini API (with clear fallback)."""
+    """Generate a grounded, cited answer using Gemini API with auto-fallback on 404 model deprecation."""
     if not retrieved:
         return {
-            "summary": (
-                "No text content was found in the selected document scope. "
-                "Please upload a text-based PDF (not a scanned image) or clear your document filter."
-            ),
+            "summary": "The requested information was not found in the uploaded documents.",
             "bullets": [],
-            "note": "Phase 2 RAG backend — upload a readable PDF to ask questions.",
+            "note": "Upload a text-based PDF or clear your document filter to search all uploaded files.",
         }
 
     client = get_client()
@@ -251,15 +349,11 @@ def generate_answer(
         )
     context_text = "\n\n---\n\n".join(context_blocks)
 
-    prompt = f"""You are AutoSpec AI, a precise technical document assistant.
-Answer the user's question strictly using ONLY the provided PDF excerpts below.
-If the excerpts do not contain the exact answer, clearly say so in the summary and explain what the document does mention.
-
-Return your response as valid JSON ONLY (no markdown fences) with this exact shape:
+    prompt = f"""Return your response as valid JSON ONLY (no markdown fences) with this exact shape:
 {{
-  "summary": "A clear 1-3 sentence direct answer. You may use **bold** and `inline code` for key specs/values.",
-  "bullets": ["Concise key fact with page mention", "Another key fact"],
-  "note": "Short note mentioning any caveat or exact page reference"
+  "summary": "A clear 1-3 sentence direct answer grounded ONLY in the excerpts. If insufficient, use: The requested information was not found in the uploaded documents.",
+  "bullets": ["Concise key fact with exact page mention"],
+  "note": "Short note referencing exact source file/page numbers"
 }}
 
 PDF EXCERPTS:
@@ -269,13 +363,22 @@ USER QUESTION:
 {question}
 """
 
+    active_model = get_chat_model()
     try:
-        config = types.GenerateContentConfig(temperature=0.2) if types else None
-        response = client.models.generate_content(
-            model=get_chat_model(),
-            contents=prompt,
-            config=config,
-        )
+        try:
+            response = _invoke_gemini(client, active_model, prompt)
+        except Exception as exc:
+            err_lower = str(exc).lower()
+            if "404" in err_lower or "not_found" in err_lower or "no longer available" in err_lower:
+                available = list_available_generation_models(client)
+                fallback_model = _pick_fallback_model(available, active_model)
+                if not fallback_model:
+                    raise
+                active_model = fallback_model
+                response = _invoke_gemini(client, active_model, prompt)
+            else:
+                raise
+
         raw_text = (getattr(response, "text", "") or "").strip()
         parsed = _parse_json_reply(raw_text)
         if parsed:
@@ -283,25 +386,26 @@ USER QUESTION:
                 "summary": str(parsed.get("summary", "")).strip(),
                 "bullets": [str(b) for b in parsed.get("bullets", []) if b],
                 "note": str(parsed.get("note", "")).strip()
-                or "Answer grounded in uploaded PDF context via Gemini API.",
+                or f"Answer grounded in uploaded PDF context via {active_model}.",
             }
         if raw_text:
             return {
                 "summary": raw_text,
                 "bullets": [],
-                "note": "Answer grounded in uploaded PDF context via Gemini API.",
+                "note": f"Answer grounded in uploaded PDF context via {active_model}.",
             }
     except Exception as exc:
+        summary, note = _classify_gemini_error(exc)
         return {
-            "summary": f"Gemini API request failed: `{type(exc).__name__}`. Check your `GEMINI_API_KEY` and internet connection.",
+            "summary": summary,
             "bullets": [
                 f"**Closest PDF excerpt ({retrieved[0]['filename']}, p. {retrieved[0]['page']}):** {retrieved[0]['excerpt']}"
             ],
-            "note": str(exc)[:220],
+            "note": note,
         }
 
     return {
         "summary": "Gemini returned an empty response. Please try rephrasing your question.",
         "bullets": [],
-        "note": "No answer generated.",
+        "note": f"Model used: {active_model}",
     }

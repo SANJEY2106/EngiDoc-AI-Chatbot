@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import time
 import uuid
@@ -18,6 +19,7 @@ from .rag import (
     generate_answer,
     get_api_key,
     get_chat_model,
+    get_embed_model,
     retrieve_relevant_chunks,
 )
 from .store import (
@@ -64,6 +66,7 @@ def health_check():
         "phase": 2,
         "geminiConfigured": bool(get_api_key()),
         "chatModel": get_chat_model(),
+        "embedModel": get_embed_model(),
         "documentCount": len(list_documents()),
     }
 
@@ -82,6 +85,17 @@ async def upload_document(file: UploadFile = File(...)):
     raw_bytes = await file.read()
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    content_hash = hashlib.sha256(raw_bytes).hexdigest()
+    existing_docs = list_documents()
+    duplicate = next(
+        (d for d in existing_docs if d.get("contentHash") == content_hash), None
+    )
+    if duplicate is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f'"{duplicate["filename"]}" is already uploaded and indexed.',
+        )
 
     doc_id = f"doc-{int(time.time())}-{uuid.uuid4().hex[:6]}"
     stored_path = UPLOADS_DIR / f"{doc_id}.pdf"
@@ -124,6 +138,7 @@ async def upload_document(file: UploadFile = File(...)):
 
     doc_record = {
         "id": doc_id,
+        "contentHash": content_hash,
         "filename": filename,
         "title": clean_title,
         "category": "Uploaded PDF",
